@@ -31,6 +31,8 @@ function createTextElement(text) {
 
 let nextUnitOfWork = null; // 下一个要处理的工作单元
 let wipRoot = null; // fiber 树的根节点
+let currentRoot = null; // 已经提交到 DOM 的 fiber 树
+let deletions = null; // 需要删除的 fiber 节点
 
 function render(element, container) {
   wipRoot = {
@@ -38,8 +40,10 @@ function render(element, container) {
     props: {
       children: [element],
     },
+    alternate: currentRoot,
   };
 
+  deletions = [];
   nextUnitOfWork = wipRoot;
 }
 
@@ -51,15 +55,8 @@ function createDom(fiber) {
       ? document.createTextNode("")
       : document.createElement(fiber.type);
 
-  // 2、获取元素的所有属性键，过滤出 DOM 属性(过滤掉 children )，然后设置到 DOM 元素上
-  // 用于判断属性是否为 DOM 属性（排除 children ）
-  const isProperty = (key) => key !== "children";
-  Object.keys(fiber.props)
-    .filter(isProperty)
-    .forEach((name) => {
-      // 将属性值赋给 DOM 元素
-      dom[name] = fiber.props[name];
-    });
+  // 2、初始化 DOM 节点
+  updateDom(dom, {}, fiber.props);
 
   return dom;
 }
@@ -94,20 +91,78 @@ requestIdleCallback(workLoop);
 
 // 提交 fiber 树的根节点、让 commitWork 递归地将 fiber 树中的每一个节点附加到实际的 DOM 中
 function commitRoot() {
+  deletions.forEach(commitWork);
   commitWork(wipRoot.child);
+  // 保存以提交到 DOM 的 fiber 树
+  currentRoot = wipRoot;
   // 提交完成后清空工作根节点
   wipRoot = null;
 }
 
-// 递归地将 fiber 树中的每一个节点附加到实际的 DOM 中
+// 递归处理 fiber 节点
 function commitWork(fiber) {
   if (!fiber) {
     return;
   }
   const domParent = fiber.parent.dom;
-  domParent.appendChild(fiber.dom);
+  if (fiber.effectTag === "PLACEMENT" && fiber.dom != null) {
+    // 如果 fiber 带有 PLACEMENT 效果标签，我们将 DOM 节点附加到父 fiber 的节点上
+    domParent.appendChild(fiber.dom);
+  } else if (fiber.effectTag === "UPDATE" && fiber.dom != null) {
+    // 如果 fiber 带有 UPDATE 效果标签，我们更新 DOM 节点
+    updateDom(fiber.dom, fiber.alternate.props, fiber.props);
+  } else if (fiber.effectTag === "DELETION") {
+    // 如果 fiber 带有 DELETION 效果标签，我们将 DOM 节点从父 fiber 的节点上移除
+    domParent.removeChild(fiber.dom);
+  }
   commitWork(fiber.child);
   commitWork(fiber.sibling);
+}
+
+// isEvent 判断属性是否为名以 `"on"` 前缀开头的事件
+const isEvent = (key) => key.startsWith("on");
+// isProperty 判断属性是否为 children 且不是事件属性
+const isProperty = (key) => key !== "children" && !isEvent(key);
+// isNew 判断属性是否为新属性
+const isNew = (prev, next) => (key) => prev[key] !== next[key];
+// isGone 判断属性是否被删除
+const isGone = (prev, next) => (key) => !(key in next);
+
+// 处理 fiber 节点更新逻辑
+function updateDom(dom, prevProps, nextProps) {
+  // 移除旧的或更改的事件监听器
+  Object.keys(prevProps)
+    .filter(isEvent)
+    .filter((key) => !(key in nextProps) || isNew(prevProps, nextProps)(key))
+    .forEach((name) => {
+      const eventType = name.toLowerCase().substring(2);
+      dom.removeEventListener(eventType, prevProps[name]);
+    });
+
+  // 移除旧的属性
+  Object.keys(prevProps)
+    .filter(isProperty)
+    .filter(isGone(prevProps, nextProps))
+    .forEach((name) => {
+      dom[name] = "";
+    });
+
+  // 设置新的或更改的属性
+  Object.keys(nextProps)
+    .filter(isProperty)
+    .filter(isNew(prevProps, nextProps))
+    .forEach((name) => {
+      dom[name] = nextProps[name];
+    });
+
+  // 添加事件监听器
+  Object.keys(nextProps)
+    .filter(isEvent)
+    .filter(isNew(prevProps, nextProps))
+    .forEach((name) => {
+      const eventType = name.toLowerCase().substring(2);
+      dom.addEventListener(eventType, nextProps[name]);
+    });
 }
 
 // 执行一个工作单元
@@ -128,31 +183,7 @@ function performUnitOfWork(fiber) {
   // 2. 为元素的子节点创建对应的 fiber 结构
   // 创建 fiber 子节点
   const elements = fiber.props.children;
-  let index = 0;
-  let prevSibling = null;
-
-  while (index < elements.length) {
-    const element = elements[index];
-
-    const newFiber = {
-      type: element.type,
-      props: element.props,
-      parent: fiber,
-      dom: null,
-    };
-
-    // 将其添加到 fiber 树中
-    // 根据是否是第一个子节点，将其设置为子节点或兄弟节点
-    // 注意：这里构建的是单向链表，而不是树结构
-    if (index === 0) {
-      fiber.child = newFiber;
-    } else {
-      prevSibling.sibling = newFiber;
-    }
-
-    prevSibling = newFiber;
-    index++;
-  }
+  reconcileChildren(fiber, elements);
 
   // 3.选择下一个工作单元
   // 如果当前 Fiber 节点有子节点，则返回子节点
@@ -170,22 +201,92 @@ function performUnitOfWork(fiber) {
   }
 }
 
+// 协调子节点，对比新旧 Fiber 树并生成更新
+function reconcileChildren(wipFiber, elements) {
+  let index = 0;
+  let prevSibling = null;
+  let oldFiber = wipFiber.alternate && wipFiber.alternate.child;
+
+  while (index < elements.length || oldFiber != null) {
+    const element = elements[index];
+    let newFiber = null;
+
+    // 判断新旧元素是否为同一类型，用于决定如何处理这个节点。
+    // 三个条件的检查：新旧元素存在、旧元素存在、且新旧元素的 element.type == oldFiber.type 类型相同
+    const sameType = oldFiber && element && element.type == oldFiber.type;
+
+    // 如果 element 有对应的 oldFiber 、且元素类型相同。复用旧元素。
+    // 为 fiber 标记 effectTag 为 UPDATE 。
+    if (sameType) {
+      newFiber = {
+        type: oldFiber.type,
+        props: element.props,
+        dom: oldFiber.dom,
+        parent: wipFiber,
+        alternate: oldFiber,
+        effectTag: "UPDATE",
+      };
+    }
+
+    // 如果 element 没有对应的 oldFiber、或元素类型不同。
+    // 为 fiber 标记 effectTag 为 PLACEMENT 。
+    if (element && !sameType) {
+      newFiber = {
+        type: element.type,
+        props: element.props,
+        dom: null,
+        parent: wipFiber,
+        alternate: null,
+        effectTag: "PLACEMENT",
+      };
+    }
+
+    // 如果 oldFiber 没有对应的 element 、或元素类型不同。
+    // 为 oldFiber 标记 effectTag 为 DELETION 。
+    if (oldFiber && !sameType) {
+      oldFiber.effectTag = "DELETION";
+      deletions.push(oldFiber);
+    }
+
+    // 移动 oldFiber 指针到下一个兄弟节点，用于下一轮循环的比较
+    if (oldFiber) {
+      oldFiber = oldFiber.sibling;
+    }
+
+    if (index === 0) {
+      wipFiber.child = newFiber;
+    } else if (element) {
+      prevSibling.sibling = newFiber;
+    }
+
+    prevSibling = newFiber;
+    index++;
+  }
+}
+
 // Didact 对象：模拟 React 的 API 接口
 const Didact = { createElement, render };
 
-// 告诉 JSX 编译器在创建元素时调用 Didact.createElement 而不是 React.createElement
-/** @jsx Didact.createElement */
-const element = (
-  <div title="demo">
-    <h1>
-      <p>Hello World</p>
-      <a>link</a>
-    </h1>
-    <h2>from Didact</h2>
-  </div>
-);
+const updateValue = (e) => {
+  rerender(e.target.value);
+};
 
-const container = document.getElementById("didact-root");
+const rerender = (value = "") => {
+  // 告诉 JSX 编译器在创建元素时调用 Didact.createElement 而不是 React.createElement
+  /** @jsx Didact.createElement */
+  const element = (
+    <div>
+      <input onInput={updateValue} value={value} />
 
-// 启动渲染：虚拟 DOM → 真实 DOM → 挂载到页面
-Didact.render(element, container);
+      <div>请输入</div>
+      {value ? value : <h2>Hello React</h2>}
+    </div>
+  );
+  // 获取要挂载的 DOM 容器
+  const container = document.getElementById("didact-root");
+
+  // 使用 Didact 的 render 方法将 JSX 渲染到实际的 DOM 中
+  Didact.render(element, container);
+};
+
+rerender();
