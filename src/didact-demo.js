@@ -29,16 +29,18 @@ function createTextElement(text) {
   };
 }
 
-// 要处理的工作单元
-let nextUnitOfWork = null;
+let nextUnitOfWork = null; // 下一个要处理的工作单元
+let wipRoot = null; // fiber 树的根节点
 
 function render(element, container) {
-  nextUnitOfWork = {
+  wipRoot = {
     dom: container,
     props: {
       children: [element],
     },
   };
+
+  nextUnitOfWork = wipRoot;
 }
 
 // 创建虚拟DOM
@@ -77,12 +79,36 @@ function workLoop(deadline) {
     shouldYield = deadline.timeRemaining() < 1;
   }
 
+  // 当没有下一个工作单元且有工作根节点时
+  if (!nextUnitOfWork && wipRoot) {
+    // 调用 commitRoot 提交 fiber 根节点、将fiber 转换成虚拟 Dom，挂载到页面
+    commitRoot();
+  }
+
   // 当前工作循环结束后，注册下一次空闲时的回调
   // 这样就能在下一个空闲时间继续处理剩余的工作
   requestIdleCallback(workLoop);
 }
 
 requestIdleCallback(workLoop);
+
+// 提交 fiber 树的根节点、让 commitWork 递归地将 fiber 树中的每一个节点附加到实际的 DOM 中
+function commitRoot() {
+  commitWork(wipRoot.child);
+  // 提交完成后清空工作根节点
+  wipRoot = null;
+}
+
+// 递归地将 fiber 树中的每一个节点附加到实际的 DOM 中
+function commitWork(fiber) {
+  if (!fiber) {
+    return;
+  }
+  const domParent = fiber.parent.dom;
+  domParent.appendChild(fiber.dom);
+  commitWork(fiber.child);
+  commitWork(fiber.sibling);
+}
 
 // 执行一个工作单元
 // - fiber:当前的 fiber 节点
@@ -95,9 +121,9 @@ function performUnitOfWork(fiber) {
 
   // 如果当前 fiber 节点有父节点，将当前节点的 DOM 添加到父节点的 DOM 中
   // 这样就构建了实际的 DOM 树结构
-  if (fiber.parent) {
-    fiber.parent.dom.appendChild(fiber.dom);
-  }
+  // if (fiber.parent) {
+  //   fiber.parent.dom.appendChild(fiber.dom);
+  // }
 
   // 2. 为元素的子节点创建对应的 fiber 结构
   // 创建 fiber 子节点
