@@ -104,7 +104,15 @@ function commitWork(fiber) {
   if (!fiber) {
     return;
   }
-  const domParent = fiber.parent.dom;
+
+  // 如果父 fiber 节点没有 dom (即为函数组件)
+  // 则顺着 fiber 树往上找，直到找到一个有 dom 的父 fiber 节点。
+  let domParentFiber = fiber.parent;
+  while (!domParentFiber.dom) {
+    domParentFiber = domParentFiber.parent;
+  }
+
+  const domParent = domParentFiber.dom;
   if (fiber.effectTag === "PLACEMENT" && fiber.dom != null) {
     // 如果 fiber 带有 PLACEMENT 效果标签，我们将 DOM 节点附加到父 fiber 的节点上
     domParent.appendChild(fiber.dom);
@@ -112,11 +120,20 @@ function commitWork(fiber) {
     // 如果 fiber 带有 UPDATE 效果标签，我们更新 DOM 节点
     updateDom(fiber.dom, fiber.alternate.props, fiber.props);
   } else if (fiber.effectTag === "DELETION") {
-    // 如果 fiber 带有 DELETION 效果标签，我们将 DOM 节点从父 fiber 的节点上移除
-    domParent.removeChild(fiber.dom);
+    commitDeletion(fiber, domParent);
   }
   commitWork(fiber.child);
   commitWork(fiber.sibling);
+}
+
+// 如果当前 fiber 节点没有 dom (即为函数组件)
+// 则需要往下找，直到找到一个有 DOM 节点的子fiber 节点。
+function commitDeletion(fiber, domParent) {
+  if (fiber.dom) {
+    domParent.removeChild(fiber.dom);
+  } else {
+    commitDeletion(fiber.child, domParent);
+  }
 }
 
 // isEvent 判断属性是否为名以 `"on"` 前缀开头的事件
@@ -168,24 +185,15 @@ function updateDom(dom, prevProps, nextProps) {
 // 执行一个工作单元
 // - fiber:当前的 fiber 节点
 function performUnitOfWork(fiber) {
-  // 1. 将当前 fiber 对应的元素添加到 `DOM` 中
-  // 如果当前 fiber 节点还没有对应的 DOM 节点，则创建一个
-  if (!fiber.dom) {
-    fiber.dom = createDom(fiber);
+  // 判断 fiber 节点是否为函数组件对应不同的处理逻辑
+  const isFunctionComponent = fiber.type instanceof Function;
+  if (isFunctionComponent) {
+    updateFunctionComponent(fiber);
+  } else {
+    updateHostComponent(fiber);
   }
 
-  // 如果当前 fiber 节点有父节点，将当前节点的 DOM 添加到父节点的 DOM 中
-  // 这样就构建了实际的 DOM 树结构
-  // if (fiber.parent) {
-  //   fiber.parent.dom.appendChild(fiber.dom);
-  // }
-
-  // 2. 为元素的子节点创建对应的 fiber 结构
-  // 创建 fiber 子节点
-  const elements = fiber.props.children;
-  reconcileChildren(fiber, elements);
-
-  // 3.选择下一个工作单元
+  // 选择下一个工作单元
   // 如果当前 Fiber 节点有子节点，则返回子节点
   // 否则，向上遍历父节点，直到找到有兄弟节点的节点，并返回该兄弟节点
   if (fiber.child) {
@@ -199,6 +207,24 @@ function performUnitOfWork(fiber) {
     }
     nextFiber = nextFiber.parent;
   }
+}
+
+// 处理普通的fiber节点
+function updateHostComponent(fiber) {
+  // 如果当前 fiber 节点还没有对应的 DOM 节点，则创建一个
+  if (!fiber.dom) {
+    fiber.dom = createDom(fiber);
+  }
+
+  // 为元素的子节点创建对应的 fiber 结构
+  const elements = fiber.props.children;
+  reconcileChildren(fiber, elements);
+}
+
+// 处理函数组件对应的 fiber 节点
+function updateFunctionComponent(fiber) {
+  const children = [fiber.type(fiber.props)];
+  reconcileChildren(fiber, children);
 }
 
 // 协调子节点，对比新旧 Fiber 树并生成更新
@@ -267,26 +293,11 @@ function reconcileChildren(wipFiber, elements) {
 // Didact 对象：模拟 React 的 API 接口
 const Didact = { createElement, render };
 
-const updateValue = (e) => {
-  rerender(e.target.value);
-};
-
-const rerender = (value = "") => {
-  // 告诉 JSX 编译器在创建元素时调用 Didact.createElement 而不是 React.createElement
-  /** @jsx Didact.createElement */
-  const element = (
-    <div>
-      <input onInput={updateValue} value={value} />
-
-      <div>请输入</div>
-      {value ? value : <h2>Hello React</h2>}
-    </div>
-  );
-  // 获取要挂载的 DOM 容器
-  const container = document.getElementById("didact-root");
-
-  // 使用 Didact 的 render 方法将 JSX 渲染到实际的 DOM 中
-  Didact.render(element, container);
-};
-
-rerender();
+function App(props) {
+  return <h1>Hi {props.name}</h1>;
+}
+// 告诉 JSX 编译器在创建元素时调用 Didact.createElement 而不是 React.createElement
+/** @jsx Didact.createElement */
+const element = <App name="foo" />;
+const container = document.getElementById("didact-root");
+Didact.render(element, container);
