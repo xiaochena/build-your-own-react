@@ -29,32 +29,119 @@ function createTextElement(text) {
   };
 }
 
-// render 用来把虚拟 DOM 转换成真实 DOM 并挂载到页面
-// - element：虚拟 DOM 节点
-// - container：真实 DOM 容器
-// - 核心思路：递归遍历虚拟 DOM 树 → 创建真实 DOM → 挂载到父节点
+// 要处理的工作单元
+let nextUnitOfWork = null;
+
 function render(element, container) {
+  nextUnitOfWork = {
+    dom: container,
+    props: {
+      children: [element],
+    },
+  };
+}
+
+// 创建虚拟DOM
+function createDom(fiber) {
   // 1、如果是文本节点，创建 TextNode，否则创建对应标签
   const dom =
-    element.type == "TEXT_ELEMENT"
+    fiber.type == "TEXT_ELEMENT"
       ? document.createTextNode("")
-      : document.createElement(element.type);
+      : document.createElement(fiber.type);
 
   // 2、获取元素的所有属性键，过滤出 DOM 属性(过滤掉 children )，然后设置到 DOM 元素上
   // 用于判断属性是否为 DOM 属性（排除 children ）
   const isProperty = (key) => key !== "children";
-  Object.keys(element.props)
+  Object.keys(fiber.props)
     .filter(isProperty)
     .forEach((name) => {
       // 将属性值赋给 DOM 元素
-      dom[name] = element.props[name];
+      dom[name] = fiber.props[name];
     });
 
-  // 3、递归地渲染子元素
-  element.props.children.forEach((child) => render(child, dom));
+  return dom;
+}
 
-  // 4、将渲染后的元素附加到容器
-  container.appendChild(dom);
+// 工作循环函数，在空闲时间执行工作单元
+// - deadline:当前帧的空闲时间信息
+function workLoop(deadline) {
+  // 标记是否应该让出控制权给浏览器
+  let shouldYield = false;
+
+  // 在有待处理工作且不需要让出控制权的情况下持续工作
+  while (nextUnitOfWork && !shouldYield) {
+    // 执行当前工作单元，并获取下一个要处理的工作单元
+    nextUnitOfWork = performUnitOfWork(nextUnitOfWork);
+    // 检查剩余时间是否少于1毫秒，如果是则应该让出控制权
+    // 这样可以避免阻塞浏览器的其他任务（如用户交互、动画等）
+    shouldYield = deadline.timeRemaining() < 1;
+  }
+
+  // 当前工作循环结束后，注册下一次空闲时的回调
+  // 这样就能在下一个空闲时间继续处理剩余的工作
+  requestIdleCallback(workLoop);
+}
+
+requestIdleCallback(workLoop);
+
+// 执行一个工作单元
+// - fiber:当前的 fiber 节点
+function performUnitOfWork(fiber) {
+  // 1. 将当前 fiber 对应的元素添加到 `DOM` 中
+  // 如果当前 fiber 节点还没有对应的 DOM 节点，则创建一个
+  if (!fiber.dom) {
+    fiber.dom = createDom(fiber);
+  }
+
+  // 如果当前 fiber 节点有父节点，将当前节点的 DOM 添加到父节点的 DOM 中
+  // 这样就构建了实际的 DOM 树结构
+  if (fiber.parent) {
+    fiber.parent.dom.appendChild(fiber.dom);
+  }
+
+  // 2. 为元素的子节点创建对应的 fiber 结构
+  // 创建 fiber 子节点
+  const elements = fiber.props.children;
+  let index = 0;
+  let prevSibling = null;
+
+  while (index < elements.length) {
+    const element = elements[index];
+
+    const newFiber = {
+      type: element.type,
+      props: element.props,
+      parent: fiber,
+      dom: null,
+    };
+
+    // 将其添加到 fiber 树中
+    // 根据是否是第一个子节点，将其设置为子节点或兄弟节点
+    // 注意：这里构建的是单向链表，而不是树结构
+    if (index === 0) {
+      fiber.child = newFiber;
+    } else {
+      prevSibling.sibling = newFiber;
+    }
+
+    prevSibling = newFiber;
+    index++;
+  }
+
+  // 3.选择下一个工作单元
+  // 如果当前 Fiber 节点有子节点，则返回子节点
+  // 否则，向上遍历父节点，直到找到有兄弟节点的节点，并返回该兄弟节点
+  if (fiber.child) {
+    return fiber.child;
+  }
+
+  let nextFiber = fiber;
+  while (nextFiber) {
+    if (nextFiber.sibling) {
+      return nextFiber.sibling;
+    }
+    nextFiber = nextFiber.parent;
+  }
 }
 
 // Didact 对象：模拟 React 的 API 接口
@@ -64,7 +151,10 @@ const Didact = { createElement, render };
 /** @jsx Didact.createElement */
 const element = (
   <div title="demo">
-    <h1>Hello World</h1>
+    <h1>
+      <p>Hello World</p>
+      <a>link</a>
+    </h1>
     <h2>from Didact</h2>
   </div>
 );
