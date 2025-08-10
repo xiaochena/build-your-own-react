@@ -4,6 +4,7 @@ const HtmlWebpackPlugin = require("html-webpack-plugin");
 module.exports = {
   entry: {
     "react-demo": "./src/react-demo.js",
+    "didact-demo": "./src/didact-demo.js",
   },
   output: {
     path: path.resolve(__dirname, "dist"),
