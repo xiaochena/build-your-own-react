@@ -33,6 +33,8 @@ let nextUnitOfWork = null; // 下一个要处理的工作单元
 let wipRoot = null; // fiber 树的根节点
 let currentRoot = null; // 已经提交到 DOM 的 fiber 树
 let deletions = null; // 需要删除的 fiber 节点
+let wipFiber = null; // 当前正在工作的函数组件 fiber 节点
+let hookIndex = null; // 当前正在处理的 hook 在 hooks 数组中的位置
 
 function render(element, container) {
   wipRoot = {
@@ -223,8 +225,53 @@ function updateHostComponent(fiber) {
 
 // 处理函数组件对应的 fiber 节点
 function updateFunctionComponent(fiber) {
+  wipFiber = fiber;
+  hookIndex = 0;
+  wipFiber.hooks = [];
   const children = [fiber.type(fiber.props)];
   reconcileChildren(fiber, children);
+}
+
+function useState(initial) {
+  // 1:从旧 Fiber 中获取当前 hook 对应的旧值（用以保留 state）
+  const oldHook =
+    wipFiber.alternate &&
+    wipFiber.alternate.hooks &&
+    wipFiber.alternate.hooks[hookIndex];
+
+  // 2:创建新的 hook 实例，初始化 state（若旧 hook 存在，则复用旧 state）
+  const hook = {
+    state: oldHook ? oldHook.state : initial, // 当前状态值
+    queue: [], // 将来的 setState 动作列表（action 队列）
+  };
+
+  // 3:将旧的 action 队列执行一遍，得到最终的 state（支持多次 setState 累积）
+  const actions = oldHook ? oldHook.queue : [];
+  actions.forEach((action) => {
+    hook.state = action(hook.state); // action 是函数:上一个 state => 新 state
+  });
+
+  // 4:定义 setState，用于更新当前 hook 的状态
+  const setState = (action) => {
+    // 把新的更新 action 放入当前 hook 的 queue
+    hook.queue.push(action);
+
+    // 触发整个应用重新渲染:构建新的 Fiber 树根节点
+    wipRoot = {
+      dom: currentRoot.dom, // 当前根节点 DOM
+      props: currentRoot.props, // 当前根节点 props（即 App）
+      alternate: currentRoot, // 指向旧的 Fiber 树（用于 diff）
+    };
+    nextUnitOfWork = wipRoot; // 设置下一轮的第一个工作单元
+    deletions = []; // 初始化删除节点数组
+  };
+
+  // 5:将当前 hook 添加进当前正在处理的 Fiber 节点
+  wipFiber.hooks.push(hook);
+  hookIndex++; // 为下一个 hook 做准备
+
+  // 6:返回当前状态值和 setState 函数
+  return [hook.state, setState];
 }
 
 // 协调子节点，对比新旧 Fiber 树并生成更新
@@ -291,13 +338,15 @@ function reconcileChildren(wipFiber, elements) {
 }
 
 // Didact 对象：模拟 React 的 API 接口
-const Didact = { createElement, render };
+const Didact = { createElement, render, useState };
 
-function App(props) {
-  return <h1>Hi {props.name}</h1>;
-}
 // 告诉 JSX 编译器在创建元素时调用 Didact.createElement 而不是 React.createElement
 /** @jsx Didact.createElement */
-const element = <App name="foo" />;
+function Counter() {
+  const [state, setState] = Didact.useState(1);
+  return <h1 onClick={() => setState((c) => c + 1)}>Count: {state}</h1>;
+}
+
+const element = <Counter />;
 const container = document.getElementById("didact-root");
 Didact.render(element, container);
